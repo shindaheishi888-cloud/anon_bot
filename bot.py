@@ -329,5 +329,7 @@ def run_dummy_server():
 
 threading.Thread(target=run_dummy_server, daemon=True).start()
 
-print("Бот запущен...")
+print("Бот запускается, ждем 5 секунд для сброса старых сессий...")
+time.sleep(5) # Ждем 5 секунд, чтобы старый процесс Render успел умереть
+print("Бот запущен!")
 bot.infinity_polling()
