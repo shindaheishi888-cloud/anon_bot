@@ -13,18 +13,22 @@ load_dotenv()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 PUBLIC_CHANNEL_ID = os.getenv("PUBLIC_CHANNEL_ID")
-# Канал, где сидят админы и управляют ботом (скрытый от всех)
-ADMIN_CHANNEL_ID = os.getenv("ADMIN_CHANNEL_ID") 
+ADMIN_CHANNEL_ID = os.getenv("ADMIN_CHANNEL_ID")
 ADMIN_IDS = [int(x.strip()) for x in os.getenv("ADMIN_IDS").split(",")]
 
 bot = telebot.TeleBot(BOT_TOKEN)
-bot.remove_webhook()
-time.sleep(1)
+
+# Принудительно сбрасываем старые соединения (лечит ошибку 409)
+try:
+    bot.remove_webhook()
+    time.sleep(1)
+except:
+    pass
+
 conn = sqlite3.connect('anon_bot.db', check_same_thread=False)
 
 def init_db():
     cur = conn.cursor()
-    # В таблице users добавляем поля для бана: причина и дата разбана
     cur.execute('''CREATE TABLE IF NOT EXISTS users (
         user_id INTEGER PRIMARY KEY, 
         consent_at TEXT, 
@@ -33,7 +37,6 @@ def init_db():
         ban_reason TEXT,
         last_msg REAL
     )''')
-    # В таблице messages добавляем ID сообщения в публичном канале, чтобы потом удалять
     cur.execute('''CREATE TABLE IF NOT EXISTS messages (
         admin_msg_id INTEGER PRIMARY KEY, 
         admin_id INTEGER, 
@@ -135,7 +138,6 @@ def handle_message(message):
     admin_caption = user_text if user_text else "Без текста"
     unique_id = f"{user_id}_{int(time.time())}"
     
-    # Кнопки управления заявкой
     markup = types.InlineKeyboardMarkup()
     markup.add(
         types.InlineKeyboardButton("✅ Опубликовать", callback_data=f"pub:{user_id}:{unique_id}"),
@@ -146,7 +148,6 @@ def handle_message(message):
     profile_link = f'<a href="tg://user?id={user_id}">{message.from_user.first_name}</a>' + (f" (@{message.from_user.username})" if message.from_user.username else "")
     admin_msg_text = f"📩 <b>Новая заявка</b>\n👤 Автор: {profile_link}\n🆔 ID: <code>{user_id}</code>\n\n💬 {user_text}"
 
-    # Отправляем карточку в СКРЫТЫЙ канал управления
     try:
         if message.photo:
             sent_msg = bot.send_photo(ADMIN_CHANNEL_ID, message.photo[-1].file_id, caption=admin_msg_text, parse_mode='HTML', reply_markup=markup)
@@ -205,7 +206,6 @@ def handle_callback(call):
             log_text = f"✅ <b>Опубликовано</b>\n👤 Отправитель: {user_link}\n👑 Опубликовал: {admin_link}"
             bot.send_message(ADMIN_CHANNEL_ID, log_text, parse_mode='HTML', reply_to_message_id=call.message.message_id)
             
-            # Меняем кнопки на "Удалить пост"
             markup = types.InlineKeyboardMarkup()
             markup.add(types.InlineKeyboardButton("🗑 Удалить из канала", callback_data=f"del:{pub_msg.message_id}"))
             bot.edit_message_reply_markup(ADMIN_CHANNEL_ID, call.message.message_id, reply_markup=markup)
@@ -227,7 +227,6 @@ def handle_callback(call):
         bot.register_next_step_handler(msg, process_ban, real_user_id, admin_link, unique_id, call.message.message_id)
         return
 
-# Обработка удаления из публичного канала
 @bot.callback_query_handler(func=lambda call: call.data.startswith('del:'))
 def handle_delete(call):
     if call.from_user.id not in ADMIN_IDS:
@@ -250,7 +249,6 @@ def process_reject(message, real_user_id, admin_link, unique_id, admin_msg_id):
     try: bot.send_message(real_user_id, f"❌ Отклонено. Причина: {message.text}")
     except: pass
     
-    # Удаляем карточку у всех
     delete_all_cards(unique_id)
 
 def process_ban(message, real_user_id, admin_link, unique_id, admin_msg_id):
@@ -283,8 +281,6 @@ def process_ban(message, real_user_id, admin_link, unique_id, admin_msg_id):
     except: pass
     
     delete_all_cards(unique_id)
-
-# --- КОМАНДЫ В КАНАЛЕ УПРАВЛЕНИЯ ---
 
 @bot.message_handler(commands=['banlist'], func=lambda message: message.chat.id == int(ADMIN_CHANNEL_ID))
 def show_banlist(message):
@@ -320,7 +316,6 @@ def unban_user(message):
     except:
         bot.reply_to(message, "Ошибка. Используйте: /unban 123456789")
 
-# --- МИНИ-СЕРВЕР ДЛЯ RENDER ---
 class SimpleHTTPRequestHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
