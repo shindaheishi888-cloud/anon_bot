@@ -18,6 +18,8 @@ ADMIN_CHANNEL_ID = os.getenv("ADMIN_CHANNEL_ID")
 ADMIN_IDS = [int(x.strip()) for x in os.getenv("ADMIN_IDS").split(",")]
 
 bot = telebot.TeleBot(BOT_TOKEN)
+bot.remove_webhook()
+time.sleep(1)
 conn = sqlite3.connect('anon_bot.db', check_same_thread=False)
 
 def init_db():
