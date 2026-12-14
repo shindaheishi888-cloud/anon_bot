@@ -5,19 +5,20 @@ import os
 from datetime import datetime, timedelta
 import time
 from dotenv import load_dotenv
-from flask import Flask, request
+
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 load_dotenv()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 PUBLIC_CHANNEL_ID = os.getenv("PUBLIC_CHANNEL_ID")
-ADMIN_CHANNEL_ID = os.getenv("LOG_CHANNEL_ID") # Канал управления
+ADMIN_CHANNEL_ID = os.getenv("LOG_CHANNEL_ID")
 ADMIN_IDS = [int(x.strip()) for x in os.getenv("ADMIN_IDS").split(",")]
 
 bot = telebot.TeleBot(BOT_TOKEN)
-app = Flask(__name__)
 
-# Принудительно сбрасываем старые соединения Telegram
+# Сброс старых вебхуков и сессий (лечит 409)
 try:
     bot.remove_webhook()
     time.sleep(1)
@@ -315,25 +316,20 @@ def unban_user(message):
     except:
         bot.reply_to(message, "Ошибка. Используйте: /unban 123456789")
 
-# --- WEBHOOK ДЛЯ RENDER ---
-@app.route('/webhook', methods=['POST'])
-def webhook():
-    if request.headers.get('content-type') == 'application/json':
-        json_string = request.get_data().decode('utf-8')
-        update = telebot.types.Update.de_json(json_string)
-        bot.process_new_updates([update])
-        return '', 200
-    else:
-        return '', 403
+class SimpleHTTPRequestHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"Bot is running")
 
-@app.route('/')
-def index():
-    return "Bot is running", 200
+def run_dummy_server():
+    port = int(os.environ.get("PORT", 10000))
+    server = HTTPServer(('0.0.0.0', port), SimpleHTTPRequestHandler)
+    server.serve_forever()
 
-# Устанавливаем Webhook при старте (Render автоматически передает RENDER_EXTERNAL_URL)
-if os.environ.get("RENDER_EXTERNAL_URL"):
-    RENDER_URL = os.environ.get("RENDER_EXTERNAL_URL")
-    bot.set_webhook(url=f"{RENDER_URL}/webhook")
-    print(f"Webhook установлен на {RENDER_URL}")
-else:
-    print("Переменная RENDER_EXTERNAL_URL не найдена. Webhook не установлен.")
+threading.Thread(target=run_dummy_server, daemon=True).start()
+
+print("Бот запускается, ждем 5 секунд для сброса старых сессий...")
+time.sleep(5)
+print("Бот запущен!")
+bot.infinity_polling()
