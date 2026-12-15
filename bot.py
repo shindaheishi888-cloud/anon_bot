@@ -1,335 +1,560 @@
+import os
+import re
+import json
+import time
+import html
+import hashlib
+import sqlite3
+import logging
+import threading
+from datetime import datetime, timezone
+
 import telebot
 from telebot import types
-import sqlite3
-import os
-from datetime import datetime, timedelta
-import time
-from dotenv import load_dotenv
+from flask import Flask, request
 
-import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
-
-load_dotenv()
-
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-PUBLIC_CHANNEL_ID = os.getenv("PUBLIC_CHANNEL_ID")
-ADMIN_CHANNEL_ID = os.getenv("LOG_CHANNEL_ID")
-ADMIN_IDS = [int(x.strip()) for x in os.getenv("ADMIN_IDS").split(",")]
-
-bot = telebot.TeleBot(BOT_TOKEN)
-
-# Сброс старых вебхуков и сессий (лечит 409)
 try:
-    bot.remove_webhook()
-    time.sleep(1)
-except:
-    pass
+    from zoneinfo import ZoneInfo
+    TZ = ZoneInfo("Europe/Kyiv")
+except Exception:  # tzdata не установлен
+    TZ = timezone.utc
 
-conn = sqlite3.connect('anon_bot.db', check_same_thread=False)
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("anonbot")
+
+# ───────────────────────── Настройки (переменные окружения) ─────────────────────────
+TOKEN = os.environ["BOT_TOKEN"].strip()
+ADMIN_CHAT_ID = int(os.environ["ADMIN_CHAT_ID"])            # скрытая группа (или канал) управления
+PUBLIC_CHANNEL_ID = int(os.environ["PUBLIC_CHANNEL_ID"])    # публичный канал
+ADMIN_IDS = {int(x) for x in (os.environ.get("ADMIN_IDS") or "").replace(" ", "").split(",") if x}
+PORT = int(os.environ.get("PORT") or 10000)
+FOOTER = os.environ.get("POST_FOOTER") or ""                # подпись под каждым постом (необязательно)
+COOLDOWN_SEC = int(os.environ.get("COOLDOWN_SEC") or 30)
+
+# База данных: если задан DATABASE_URL — используем Postgres (Neon), иначе локальный файл SQLite
+DATABASE_URL = (os.environ.get("DATABASE_URL") or "").strip()
+DB_PATH = os.environ.get("DB_PATH") or "bot.db"
+PG = bool(DATABASE_URL)
+
+# Адрес сервиса для webhook. На Render переменная RENDER_EXTERNAL_URL появляется автоматически.
+WEBHOOK_BASE = (os.environ.get("WEBHOOK_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "").rstrip("/")
+WEBHOOK_SECRET = hashlib.sha256(TOKEN.encode()).hexdigest()[:32]
+
+MAX_TEXT = 3500      # лимит текста для текстовых постов
+MAX_CAPTION = 700    # лимит подписи для фото/видео/альбома (лимит Telegram 1024, часть уходит на подпись FOOTER)
+ALBUM_WAIT = 1.5     # сколько секунд ждём остальные файлы альбома
+
+DURS = {
+    "1h": ("1 час", 3600),
+    "1d": ("1 день", 86400),
+    "7d": ("7 дней", 7 * 86400),
+    "30d": ("30 дней", 30 * 86400),
+    "perm": ("Навсегда", None),
+}
+REASONS = ["Спам / реклама", "Оскорбления", "Недопустимый контент", "Нарушение правил"]
+
+bot = telebot.TeleBot(TOKEN, parse_mode=None, threaded=True)
+esc = html.escape
+
+# ───────────────────────── База данных (Postgres или SQLite) ─────────────────────────
+if PG:
+    import psycopg2
+    import psycopg2.extras
+
+    DB_ERRORS = (psycopg2.OperationalError, psycopg2.InterfaceError)
+
+    def _connect():
+        c = psycopg2.connect(
+            DATABASE_URL,
+            cursor_factory=psycopg2.extras.RealDictCursor,
+            connect_timeout=20,
+        )
+        c.autocommit = True
+        return c
+else:
+    DB_ERRORS = ()
+
+    def _connect():
+        c = sqlite3.connect(DB_PATH, check_same_thread=False)
+        c.row_factory = sqlite3.Row
+        return c
+
+
+_conn = _connect()
+_lock = threading.Lock()
+
+
+def _run(sql, args=(), mode="write"):
+    """mode: all | one | write | insert (insert возвращает id новой строки).
+    В SQL пишем плейсхолдеры '?', для Postgres они заменяются на '%s'.
+    Если соединение с БД оборвалось (Neon засыпает), переподключаемся и повторяем."""
+    global _conn
+    with _lock:
+        for attempt in (1, 2):
+            try:
+                if PG:
+                    q = sql.replace("?", "%s")
+                    if mode == "insert":
+                        q += " RETURNING id"
+                    with _conn.cursor() as cur:
+                        cur.execute(q, args)
+                        if mode == "all":
+                            return cur.fetchall()
+                        if mode == "one":
+                            return cur.fetchone()
+                        if mode == "insert":
+                            return cur.fetchone()["id"]
+                        return None
+                cur = _conn.execute(sql, args)
+                if mode == "all":
+                    return cur.fetchall()
+                if mode == "one":
+                    return cur.fetchone()
+                _conn.commit()
+                return cur.lastrowid if mode == "insert" else None
+            except DB_ERRORS:
+                if attempt == 2:
+                    raise
+                log.warning("Соединение с БД потеряно, переподключаюсь")
+                try:
+                    _conn.close()
+                except Exception:
+                    pass
+                _conn = _connect()
+
+
+def fetch(sql, args=(), one=False):
+    return _run(sql, args, "one" if one else "all")
+
+
+def execute(sql, args=()):
+    return _run(sql, args, "write")
+
+
+def insert_id(sql, args=()):
+    return _run(sql, args, "insert")
+
 
 def init_db():
-    cur = conn.cursor()
-    cur.execute('''CREATE TABLE IF NOT EXISTS users (
-        user_id INTEGER PRIMARY KEY, 
-        consent_at TEXT, 
-        is_blocked INTEGER, 
-        block_until TEXT,
-        ban_reason TEXT,
-        last_msg REAL
-    )''')
-    cur.execute('''CREATE TABLE IF NOT EXISTS messages (
-        admin_msg_id INTEGER PRIMARY KEY, 
-        admin_id INTEGER, 
-        user_text TEXT, 
-        user_id INTEGER, 
-        unique_id TEXT,
-        public_msg_id INTEGER
-    )''')
-    conn.commit()
-    cur.close()
-
-init_db()
-
-def get_admin_name(user):
-    name = user.first_name or "Админ"
-    username = f" (@{user.username})" if user.username else ""
-    return f'<a href="tg://user?id={user.id}">{name}</a>{username} (<code>{user.id}</code>)'
-
-def delete_all_cards(unique_id):
-    cur = conn.cursor()
-    cur.execute("SELECT admin_msg_id FROM messages WHERE unique_id = ?", (unique_id,))
-    all_cards = cur.fetchall()
-    cur.close()
-    for (msg_id,) in all_cards:
-        try: bot.delete_message(chat_id=ADMIN_CHANNEL_ID, message_id=msg_id)
-        except: pass
-    cur = conn.cursor()
-    cur.execute("DELETE FROM messages WHERE unique_id = ?", (unique_id,))
-    conn.commit()
-    cur.close()
-
-@bot.message_handler(commands=['start'])
-def start(message):
-    user_id = message.from_user.id
-    cur = conn.cursor()
-    cur.execute("SELECT consent_at, is_blocked, block_until, ban_reason FROM users WHERE user_id = ?", (user_id,))
-    row = cur.fetchone()
-    cur.close()
-    
-    if row and row[1] == 1:
-        if row[2] and datetime.fromisoformat(row[2]) < datetime.now():
-            cur = conn.cursor()
-            cur.execute("UPDATE users SET is_blocked = 0, block_until = NULL, ban_reason = NULL WHERE user_id = ?", (user_id,))
-            conn.commit()
-            cur.close()
+    pk = "SERIAL PRIMARY KEY" if PG else "INTEGER PRIMARY KEY AUTOINCREMENT"
+    schema = f"""
+    CREATE TABLE IF NOT EXISTS posts(
+        id {pk},
+        user_id BIGINT NOT NULL,
+        username TEXT,
+        first_name TEXT,
+        ctype TEXT NOT NULL,
+        file_id TEXT,
+        text TEXT,
+        status TEXT NOT NULL DEFAULT 'pending',
+        admin_msg_id BIGINT,
+        public_msg_id BIGINT,
+        items TEXT,
+        public_ids TEXT,
+        created_at BIGINT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS bans(
+        user_id BIGINT PRIMARY KEY,
+        reason TEXT,
+        until BIGINT,
+        banned_at BIGINT NOT NULL,
+        banned_by BIGINT
+    );
+    """
+    with _lock:
+        if PG:
+            with _conn.cursor() as cur:
+                cur.execute(schema)
         else:
-            time_left = f"до {datetime.fromisoformat(row[2]).strftime('%d.%m.%Y %H:%M')}" if row[2] else "навсегда"
-            reason = row[3] if row[3] else "Не указана"
-            bot.send_message(message.chat.id, f"🚫 Вы заблокированы ({time_left}).\nПричина: {reason}")
-            return
+            _conn.executescript(schema)
+            # для старых файлов bot.db без новых колонок
+            for col in ("items TEXT", "public_ids TEXT"):
+                try:
+                    _conn.execute(f"ALTER TABLE posts ADD COLUMN {col}")
+                except sqlite3.OperationalError:
+                    pass
+            _conn.commit()
 
-    if row and row[0]:
-        bot.send_message(message.chat.id, "👋 Вы уже согласились.\nОтправьте текст, фото или видео.")
-        return
-        
-    markup = types.ReplyKeyboardMarkup(resize_keyboard=True, one_time_keyboard=True)
-    markup.add(types.KeyboardButton("✅ Согласен"))
-    rules = ("👋 <b>Добро пожаловать!</b>\n\n<b>Правила:</b>\n• Одно сообщение.\n• Проходит проверку.\n• В канале автор скрыт.\n\nНажмите «✅ Согласен».")
-    bot.send_message(message.chat.id, rules, parse_mode='HTML', reply_markup=markup)
 
-@bot.message_handler(func=lambda message: message.text == "✅ Согласен")
-def consent(message):
-    user_id = message.from_user.id
-    cur = conn.cursor()
-    cur.execute("INSERT OR REPLACE INTO users (user_id, consent_at, is_blocked) VALUES (?, ?, 0)", (user_id, datetime.now().isoformat()))
-    conn.commit()
-    cur.close()
-    bot.send_message(message.chat.id, "✅ Спасибо! Теперь можете отправить сообщение.", reply_markup=types.ReplyKeyboardRemove())
+# ───────────────────────── Вспомогательные функции ─────────────────────────
+def now():
+    return int(time.time())
 
-@bot.message_handler(content_types=['text', 'photo', 'video'])
-def handle_message(message):
-    user_id = message.from_user.id
-    cur = conn.cursor()
-    cur.execute("SELECT consent_at, is_blocked, block_until, last_msg FROM users WHERE user_id = ?", (user_id,))
-    row = cur.fetchone()
-    
-    if not row or not row[0]:
-        cur.close()
-        bot.send_message(message.chat.id, "Сначала нажмите /start.")
-        return
-    if row[1] == 1:
-        if row[2] and datetime.fromisoformat(row[2]) < datetime.now():
-            cur.execute("UPDATE users SET is_blocked = 0, block_until = NULL WHERE user_id = ?", (user_id,))
-            conn.commit()
-        else:
-            cur.close()
-            bot.send_message(message.chat.id, "🚫 Вы заблокированы.")
-            return
-    if row[3] and (time.time() - row[3]) < 30:
-        cur.close()
-        bot.send_message(message.chat.id, "⏳ Подождите 30 секунд.")
-        return
-        
-    cur.execute("UPDATE users SET last_msg = ? WHERE user_id = ?", (time.time(), user_id))
-    conn.commit()
-    cur.close()
-    
-    user_text = message.text if message.text else (message.caption if message.caption else "")
-    admin_caption = user_text if user_text else "Без текста"
-    unique_id = f"{user_id}_{int(time.time())}"
-    
-    markup = types.InlineKeyboardMarkup()
-    markup.add(
-        types.InlineKeyboardButton("✅ Опубликовать", callback_data=f"pub:{user_id}:{unique_id}"),
-        types.InlineKeyboardButton("❌ Отклонить", callback_data=f"rej:{user_id}:{unique_id}"),
-        types.InlineKeyboardButton("🚫 Заблокировать", callback_data=f"ban:{user_id}:{unique_id}")
+
+def fmt_until(ts):
+    if ts is None:
+        return "навсегда"
+    return datetime.fromtimestamp(ts, TZ).strftime("до %d.%m.%Y %H:%M")
+
+
+def active_ban(uid):
+    b = fetch("SELECT * FROM bans WHERE user_id=?", (uid,), one=True)
+    if not b:
+        return None
+    if b["until"] is not None and b["until"] <= now():
+        execute("DELETE FROM bans WHERE user_id=?", (uid,))
+        return None
+    return b
+
+
+def apply_ban(uid, seconds, reason, by):
+    until = None if seconds is None else now() + seconds
+    execute(
+        """INSERT INTO bans(user_id, reason, until, banned_at, banned_by) VALUES(?,?,?,?,?)
+           ON CONFLICT(user_id) DO UPDATE SET
+               reason=excluded.reason, until=excluded.until,
+               banned_at=excluded.banned_at, banned_by=excluded.banned_by""",
+        (uid, reason, until, now(), by),
     )
-    
-    profile_link = f'<a href="tg://user?id={user_id}">{message.from_user.first_name}</a>' + (f" (@{message.from_user.username})" if message.from_user.username else "")
-    admin_msg_text = f"📩 <b>Новая заявка</b>\n👤 Автор: {profile_link}\n🆔 ID: <code>{user_id}</code>\n\n💬 {user_text}"
+    notify(uid, f"🚫 Вы заблокированы {fmt_until(until)}.\nПричина: {reason}")
 
+
+def remove_ban(uid):
+    execute("DELETE FROM bans WHERE user_id=?", (uid,))
+    notify(uid, "✅ Вы разблокированы. Можете снова отправлять предложения.")
+
+
+def notify(uid, text):
     try:
-        if message.photo:
-            sent_msg = bot.send_photo(ADMIN_CHANNEL_ID, message.photo[-1].file_id, caption=admin_msg_text, parse_mode='HTML', reply_markup=markup)
-        elif message.video:
-            sent_msg = bot.send_video(ADMIN_CHANNEL_ID, message.video.file_id, caption=admin_msg_text, parse_mode='HTML', reply_markup=markup)
+        bot.send_message(uid, text)
+    except Exception as e:
+        log.warning("Не удалось написать пользователю %s: %s", uid, e)
+
+
+def get_post(pid):
+    return fetch("SELECT * FROM posts WHERE id=?", (pid,), one=True)
+
+
+def is_admin_msg(m):
+    return bool(m.from_user and m.from_user.id in ADMIN_IDS)
+
+
+def parse_dur(s):
+    """Возвращает (ok, seconds|None). Форматы: 30m, 2h, 7d, perm."""
+    s = s.lower()
+    if s in ("perm", "forever", "навсегда"):
+        return True, None
+    mt = re.fullmatch(r"(\d+)([mhd])", s)
+    if not mt:
+        return False, None
+    n, unit = int(mt.group(1)), mt.group(2)
+    return True, n * {"m": 60, "h": 3600, "d": 86400}[unit]
+
+
+# ───────────────────────── Карточка в чате управления ─────────────────────────
+STATUS_LABEL = {
+    "pending": "⏳ ожидает",
+    "published": "✅ опубликовано",
+    "rejected": "❌ отклонено",
+    "deleted": "🗑 удалено",
+}
+
+
+def card_text(p):
+    author = f'<a href="tg://user?id={p["user_id"]}">{esc(p["first_name"] or "—")}</a>'
+    uname = f'@{esc(p["username"])}' if p["username"] else "без username"
+    head = (
+        f"📨 <b>Предложка #{p['id']}</b> · {STATUS_LABEL.get(p['status'], p['status'])}\n"
+        f"👤 {author} ({uname})\n"
+        f"🆔 <code>{p['user_id']}</code>\n"
+    )
+    if p["ctype"] == "album":
+        head += f"🖼 Альбом: {len(json.loads(p['items']))} шт.\n"
+    b = active_ban(p["user_id"])
+    if b:
+        head += f"🔨 Автор заблокирован ({fmt_until(b['until'])}): {esc(b['reason'] or '')}\n"
+    return head + "\n" + esc(p["text"] or "")
+
+
+def card_kb(p):
+    pid = p["id"]
+    kb = types.InlineKeyboardMarkup()
+    if p["status"] == "pending":
+        kb.row(
+            types.InlineKeyboardButton("✅ Опубликовать", callback_data=f"pub:{pid}"),
+            types.InlineKeyboardButton("❌ Отклонить", callback_data=f"rej:{pid}"),
+        )
+    elif p["status"] == "published":
+        kb.row(types.InlineKeyboardButton("🗑 Удалить из канала", callback_data=f"del:{pid}"))
+    if active_ban(p["user_id"]):
+        kb.row(types.InlineKeyboardButton("♻️ Разбанить автора", callback_data=f"ubp:{pid}"))
+    else:
+        kb.row(types.InlineKeyboardButton("🔨 Бан автора", callback_data=f"banmenu:{pid}"))
+    return kb
+
+
+def album_media(items, caption=None):
+    media = []
+    for i, (t, fid) in enumerate(items):
+        cap = caption if (i == 0 and caption) else None
+        if t == "photo":
+            media.append(types.InputMediaPhoto(fid, caption=cap))
         else:
-            sent_msg = bot.send_message(ADMIN_CHANNEL_ID, admin_msg_text, parse_mode='HTML', reply_markup=markup)
-        
-        cur = conn.cursor()
-        cur.execute("INSERT INTO messages (admin_msg_id, admin_id, user_text, user_id, unique_id) VALUES (?, ?, ?, ?, ?)", (sent_msg.message_id, ADMIN_CHANNEL_ID, user_text, user_id, unique_id))
-        conn.commit()
-        cur.close()
-    except Exception as e:
-        print(f"Ошибка отправки в канал управления: {e}")
-            
-    bot.send_message(message.chat.id, "✅ Сообщение отправлено на проверку.")
+            media.append(types.InputMediaVideo(fid, caption=cap))
+    return media
 
-@bot.callback_query_handler(func=lambda call: call.data.startswith(('pub:', 'rej:', 'ban:')))
-def handle_callback(call):
-    if call.from_user.id not in ADMIN_IDS:
-        bot.answer_callback_query(call.id, "У вас нет прав.")
-        return
-        
-    action, user_id_str, unique_id = call.data.split(':')
-    user_id = int(user_id_str)
-    admin_link = get_admin_name(call.from_user)
-    
-    cur = conn.cursor()
-    cur.execute("SELECT user_text, user_id FROM messages WHERE admin_msg_id = ?", (call.message.message_id,))
-    db_row = cur.fetchone()
-    cur.close()
-    
-    if not db_row:
-        bot.answer_callback_query(call.id, "Эта заявка уже обработана!")
-        return
-        
-    pure_text, real_user_id = db_row
-    user_link = f'<a href="tg://user?id={real_user_id}">ID: {real_user_id}</a>'
 
-    if action == 'pub':
+def send_card(pid):
+    p = get_post(pid)
+    kb = card_kb(p)
+    txt = card_text(p)
+    if p["ctype"] == "text":
+        msg = bot.send_message(ADMIN_CHAT_ID, txt, parse_mode="HTML",
+                               reply_markup=kb, disable_web_page_preview=True)
+    elif p["ctype"] == "photo":
+        msg = bot.send_photo(ADMIN_CHAT_ID, p["file_id"], caption=txt, parse_mode="HTML", reply_markup=kb)
+    elif p["ctype"] == "video":
+        msg = bot.send_video(ADMIN_CHAT_ID, p["file_id"], caption=txt, parse_mode="HTML", reply_markup=kb)
+    else:  # album: к альбому нельзя прикрепить кнопки, поэтому файлы + отдельная карточка с кнопками под ними
+        bot.send_media_group(ADMIN_CHAT_ID, album_media(json.loads(p["items"])))
+        msg = bot.send_message(ADMIN_CHAT_ID, txt, parse_mode="HTML",
+                               reply_markup=kb, disable_web_page_preview=True)
+    execute("UPDATE posts SET admin_msg_id=? WHERE id=?", (msg.message_id, pid))
+
+
+def refresh_card(pid):
+    p = get_post(pid)
+    try:
+        if p["ctype"] in ("text", "album"):
+            bot.edit_message_text(card_text(p), ADMIN_CHAT_ID, p["admin_msg_id"], parse_mode="HTML",
+                                  reply_markup=card_kb(p), disable_web_page_preview=True)
+        else:
+            bot.edit_message_caption(card_text(p), ADMIN_CHAT_ID, p["admin_msg_id"], parse_mode="HTML",
+                                     reply_markup=card_kb(p))
+    except telebot.apihelper.ApiTelegramException as e:
+        if "not modified" not in str(e):
+            log.warning("refresh_card: %s", e)
+
+
+# ───────────────────────── Публикация / удаление ─────────────────────────
+def publish(p):
+    text = (p["text"] or "").strip()
+    if FOOTER:
+        text = (text + "\n\n" + FOOTER).strip()
+    # без parse_mode, чтобы пользователь не мог вставить разметку
+    if p["ctype"] == "text":
+        ids = [bot.send_message(PUBLIC_CHANNEL_ID, text, disable_web_page_preview=True).message_id]
+    elif p["ctype"] == "photo":
+        ids = [bot.send_photo(PUBLIC_CHANNEL_ID, p["file_id"], caption=text or None).message_id]
+    elif p["ctype"] == "video":
+        ids = [bot.send_video(PUBLIC_CHANNEL_ID, p["file_id"], caption=text or None).message_id]
+    else:
+        msgs = bot.send_media_group(PUBLIC_CHANNEL_ID, album_media(json.loads(p["items"]), text or None))
+        ids = [x.message_id for x in msgs]
+    execute(
+        "UPDATE posts SET status='published', public_msg_id=?, public_ids=? WHERE id=?",
+        (ids[0], json.dumps(ids), p["id"]),
+    )
+
+
+def public_ids_of(p):
+    if p["public_ids"]:
+        return json.loads(p["public_ids"])
+    return [p["public_msg_id"]] if p["public_msg_id"] else []
+
+
+def delete_post(pid):
+    p = get_post(pid)
+    if not p:
+        return False, "Пост не найден"
+    ids = public_ids_of(p)
+    if p["status"] != "published" or not ids:
+        return False, "Этот пост не опубликован в канале"
+    deleted, last_err = 0, None
+    for mid in ids:
         try:
-            if call.message.photo:
-                pub_msg = bot.send_photo(PUBLIC_CHANNEL_ID, call.message.photo[-1].file_id, caption=pure_text)
-            elif call.message.video:
-                pub_msg = bot.send_video(PUBLIC_CHANNEL_ID, call.message.video.file_id, caption=pure_text)
-            else:
-                pub_msg = bot.send_message(PUBLIC_CHANNEL_ID, pure_text)
-                
-            bot.answer_callback_query(call.id, "Опубликовано")
-            
-            cur = conn.cursor()
-            cur.execute("UPDATE messages SET public_msg_id = ? WHERE admin_msg_id = ?", (pub_msg.message_id, call.message.message_id))
-            conn.commit()
-            cur.close()
-            
-            log_text = f"✅ <b>Опубликовано</b>\n👤 Отправитель: {user_link}\n👑 Опубликовал: {admin_link}"
-            bot.send_message(ADMIN_CHANNEL_ID, log_text, parse_mode='HTML', reply_to_message_id=call.message.message_id)
-            
-            markup = types.InlineKeyboardMarkup()
-            markup.add(types.InlineKeyboardButton("🗑 Удалить из канала", callback_data=f"del:{pub_msg.message_id}"))
-            bot.edit_message_reply_markup(ADMIN_CHANNEL_ID, call.message.message_id, reply_markup=markup)
-            
-            try: bot.send_message(real_user_id, "✅ Ваше сообщение опубликовано.")
-            except: pass
-        except Exception as e:
-            bot.answer_callback_query(call.id, "Ошибка публикации", show_alert=True)
-            
-    elif action == 'rej':
-        bot.answer_callback_query(call.id)
-        msg = bot.send_message(ADMIN_CHANNEL_ID, "✏️ Напишите причину отклонения (ответом на это сообщение):")
-        bot.register_next_step_handler(msg, process_reject, real_user_id, admin_link, unique_id, call.message.message_id)
-        return
-        
-    elif action == 'ban':
-        bot.answer_callback_query(call.id)
-        msg = bot.send_message(ADMIN_CHANNEL_ID, "✏️ Напишите срок и причину бана (например: `7d Спам` или `1h Мат`):")
-        bot.register_next_step_handler(msg, process_ban, real_user_id, admin_link, unique_id, call.message.message_id)
-        return
+            bot.delete_message(PUBLIC_CHANNEL_ID, mid)
+            deleted += 1
+        except telebot.apihelper.ApiTelegramException as e:
+            last_err = e
+    if deleted == 0:
+        return False, f"Не удалось удалить: {last_err}"
+    execute("UPDATE posts SET status='deleted' WHERE id=?", (pid,))
+    refresh_card(pid)
+    return True, "Удалено из канала"
 
-@bot.callback_query_handler(func=lambda call: call.data.startswith('del:'))
-def handle_delete(call):
+
+# ───────────────────────── Банлист ─────────────────────────
+def banlist_view():
+    rows = fetch(
+        """SELECT b.*,
+                  (SELECT username FROM posts
+                    WHERE user_id=b.user_id AND username IS NOT NULL
+                    ORDER BY id DESC LIMIT 1) AS username
+             FROM bans b
+            WHERE b.until IS NULL OR b.until>?
+            ORDER BY b.banned_at DESC""",
+        (now(),),
+    )
+    if not rows:
+        return "Список банов пуст ✅", None
+    kb = types.InlineKeyboardMarkup()
+    lines = [f"🔨 <b>Активные баны: {len(rows)}</b>\n"]
+    for r in rows[:30]:
+        uname = f"@{esc(r['username'])}" if r["username"] else "без username"
+        lines.append(
+            f"• {uname} · <code>{r['user_id']}</code>\n"
+            f"   {fmt_until(r['until'])} · {esc(r['reason'] or '')}"
+        )
+        kb.add(types.InlineKeyboardButton(f"♻️ Разбан {r['user_id']}", callback_data=f"unban:{r['user_id']}"))
+    if len(rows) > 30:
+        lines.append(f"\n…и ещё {len(rows) - 30}")
+    return "\n".join(lines), kb
+
+
+# ───────────────────────── Команды админов ─────────────────────────
+ADMIN_HELP = (
+    "<b>Команды администратора</b>\n"
+    "/banlist — список банов (username, ID, срок, причина)\n"
+    "/unban &lt;ID&gt; — разбан по ID\n"
+    "/ban &lt;ID | pНОМЕР&gt; &lt;срок&gt; &lt;причина&gt; — бан. Срок: 30m, 2h, 7d, perm. "
+    "Напр.: <code>/ban 123456789 7d Спам</code>\n"
+    "/delpost &lt;номер&gt; — удалить пост из канала\n"
+    "/id — показать ID этого чата\n\n"
+    "Бан, публикация и удаление также доступны кнопками на карточках в чате управления."
+)
+
+
+@bot.message_handler(commands=["id"])
+def cmd_id(m):
+    if is_admin_msg(m):
+        bot.reply_to(m, f"ID этого чата: <code>{m.chat.id}</code>", parse_mode="HTML")
+
+
+@bot.message_handler(commands=["help"])
+def cmd_help(m):
+    if is_admin_msg(m):
+        bot.reply_to(m, ADMIN_HELP, parse_mode="HTML")
+    elif m.chat.type == "private":
+        bot.reply_to(m, "Просто отправь текст, фото или видео — всё уйдёт на модерацию анонимно.")
+
+
+@bot.message_handler(commands=["banlist"])
+def cmd_banlist(m):
+    if not is_admin_msg(m):
+        return
+    text, kb = banlist_view()
+    bot.send_message(m.chat.id, text, parse_mode="HTML", reply_markup=kb)
+
+
+@bot.message_handler(commands=["ban"])
+def cmd_ban(m):
+    if not is_admin_msg(m):
+        return
+    args = m.text.split(maxsplit=3)
+    if len(args) < 4:
+        return bot.reply_to(m, "Формат: /ban <ID | pНОМЕР> <срок> <причина>\nНапр.: /ban 123456789 7d Спам")
+    target, dur, reason = args[1], args[2], args[3]
+    uid = None
+    if re.fullmatch(r"p\d+", target.lower()):
+        p = get_post(int(target[1:]))
+        uid = p["user_id"] if p else None
+    elif target.isdigit():
+        uid = int(target)
+    if uid is None:
+        return bot.reply_to(m, "Не нашёл пользователя/пост.")
+    ok, seconds = parse_dur(dur)
+    if not ok:
+        return bot.reply_to(m, "Неверный срок. Примеры: 30m, 2h, 7d, perm")
+    apply_ban(uid, seconds, reason, m.from_user.id)
+    bot.reply_to(m, f"🔨 {uid} заблокирован {fmt_until(None if seconds is None else now() + seconds)}.")
+
+
+@bot.message_handler(commands=["unban"])
+def cmd_unban(m):
+    if not is_admin_msg(m):
+        return
+    args = m.text.split()
+    if len(args) != 2 or not args[1].isdigit():
+        return bot.reply_to(m, "Формат: /unban <ID>")
+    uid = int(args[1])
+    if not active_ban(uid):
+        return bot.reply_to(m, "Этот пользователь не в бане.")
+    remove_ban(uid)
+    bot.reply_to(m, f"♻️ {uid} разблокирован.")
+
+
+@bot.message_handler(commands=["delpost"])
+def cmd_delpost(m):
+    if not is_admin_msg(m):
+        return
+    args = m.text.split()
+    if len(args) != 2 or not args[1].isdigit():
+        return bot.reply_to(m, "Формат: /delpost <номер>")
+    ok, msg = delete_post(int(args[1]))
+    bot.reply_to(m, ("🗑 " if ok else "⚠️ ") + msg)
+
+
+# ───────────────────────── Кнопки (callback) ─────────────────────────
+@bot.callback_query_handler(func=lambda c: True)
+def on_cb(call):
     if call.from_user.id not in ADMIN_IDS:
-        bot.answer_callback_query(call.id, "У вас нет прав.")
-        return
-    msg_id = int(call.data.split(':')[1])
+        return bot.answer_callback_query(call.id, "Нет доступа", show_alert=True)
+    parts = call.data.split(":")
+    act = parts[0]
     try:
-        bot.delete_message(PUBLIC_CHANNEL_ID, msg_id)
-        bot.answer_callback_query(call.id, "Пост удален из канала!")
-        bot.edit_message_text("🗑 Пост удален из канала.", ADMIN_CHANNEL_ID, call.message.message_id)
-    except Exception as e:
-        bot.answer_callback_query(call.id, "Не удалось удалить. Бот админ?", show_alert=True)
+        # разбан из списка банов
+        if act == "unban":
+            uid = int(parts[1])
+            if active_ban(uid):
+                remove_ban(uid)
+            text, kb = banlist_view()
+            try:
+                bot.edit_message_text(text, call.message.chat.id, call.message.message_id,
+                                      parse_mode="HTML", reply_markup=kb)
+            except telebot.apihelper.ApiTelegramException:
+                pass
+            return bot.answer_callback_query(call.id, "Разбанен")
 
-def process_reject(message, real_user_id, admin_link, unique_id, admin_msg_id):
-    if message.from_user.id not in ADMIN_IDS: return
-    user_link = f'<a href="tg://user?id={real_user_id}">ID: {real_user_id}</a>'
-    
-    log_text = f"❌ <b>Отклонено</b>\n👤 Отправитель: {user_link}\n👑 Отклонил: {admin_link}\n📝 Причина: {message.text}"
-    bot.send_message(ADMIN_CHANNEL_ID, log_text, parse_mode='HTML', reply_to_message_id=admin_msg_id)
-    try: bot.send_message(real_user_id, f"❌ Отклонено. Причина: {message.text}")
-    except: pass
-    
-    delete_all_cards(unique_id)
+        pid = int(parts[1])
+        p = get_post(pid)
+        if not p:
+            return bot.answer_callback_query(call.id, "Пост не найден", show_alert=True)
 
-def process_ban(message, real_user_id, admin_link, unique_id, admin_msg_id):
-    if message.from_user.id not in ADMIN_IDS: return
-    
-    parts = message.text.split(maxsplit=1)
-    duration = parts[0].lower()
-    reason = parts[1] if len(parts) > 1 else "Не указана"
-    
-    block_until = None
-    time_text = "навсегда"
-    
-    if duration.endswith('d'):
-        block_until = (datetime.now() + timedelta(days=int(duration[:-1]))).isoformat()
-        time_text = f"на {duration[:-1]} дн."
-    elif duration.endswith('h'):
-        block_until = (datetime.now() + timedelta(hours=int(duration[:-1]))).isoformat()
-        time_text = f"на {duration[:-1]} ч."
-        
-    cur = conn.cursor()
-    cur.execute("UPDATE users SET is_blocked = 1, block_until = ?, ban_reason = ? WHERE user_id = ?", (block_until, reason, real_user_id))
-    conn.commit()
-    cur.close()
-    
-    user_link = f'<a href="tg://user?id={real_user_id}">ID: {real_user_id}</a>'
-    log_text = f"🚫 <b>Заблокирован {time_text}</b>\n👤 Нарушитель: {user_link}\n👑 Заблокировал: {admin_link}\n📝 Причина: {reason}"
-    bot.send_message(ADMIN_CHANNEL_ID, log_text, parse_mode='HTML', reply_to_message_id=admin_msg_id)
-    
-    try: bot.send_message(real_user_id, f"🚫 Вы заблокированы {time_text}.\nПричина: {reason}")
-    except: pass
-    
-    delete_all_cards(unique_id)
+        if act == "pub":
+            if p["status"] != "pending":
+                return bot.answer_callback_query(call.id, "Уже обработано")
+            publish(p)
+            refresh_card(pid)
+            notify(p["user_id"], "✅ Ваше предложение опубликовано!")
+            bot.answer_callback_query(call.id, "Опубликовано")
 
-@bot.message_handler(commands=['banlist'], func=lambda message: message.chat.id == ADMIN_CHANNEL_ID)
-def show_banlist(message):
-    if message.from_user.id not in ADMIN_IDS: return
-    cur = conn.cursor()
-    cur.execute("SELECT user_id, block_until, ban_reason FROM users WHERE is_blocked = 1")
-    bans = cur.fetchall()
-    cur.close()
-    
-    if not bans:
-        bot.reply_to(message, "✅ Список забаненных пуст.")
-        return
-        
-    text = "🚫 <b>Единый список забаненных:</b>\n\n"
-    for uid, until, reason in bans:
-        time_left = f"до {datetime.fromisoformat(until).strftime('%d.%m.%Y %H:%M')}" if until else "навсегда"
-        text += f"👤 <a href='tg://user?id={uid}'>{uid}</a> | {time_left} | {reason}\n"
-    
-    bot.reply_to(message, text, parse_mode='HTML')
+        elif act == "rej":
+            if p["status"] != "pending":
+                return bot.answer_callback_query(call.id, "Уже обработано")
+            execute("UPDATE posts SET status='rejected' WHERE id=?", (pid,))
+            refresh_card(pid)
+            notify(p["user_id"], "❌ Ваше предложение отклонено модератором.")
+            bot.answer_callback_query(call.id, "Отклонено")
 
-@bot.message_handler(commands=['unban'], func=lambda message: message.chat.id == ADMIN_CHANNEL_ID)
-def unban_user(message):
-    if message.from_user.id not in ADMIN_IDS: return
-    try:
-        target_id = int(message.text.split()[1])
-        cur = conn.cursor()
-        cur.execute("UPDATE users SET is_blocked = 0, block_until = NULL, ban_reason = NULL WHERE user_id = ?", (target_id,))
-        conn.commit()
-        cur.close()
-        admin_link = get_admin_name(message.from_user)
-        log_text = f"✅ <b>Разбанен</b>\n👤 Пользователь: <a href='tg://user?id={target_id}'>{target_id}</a>\n👑 Разбанил: {admin_link}"
-        bot.reply_to(message, log_text, parse_mode='HTML')
-    except:
-        bot.reply_to(message, "Ошибка. Используйте: /unban 123456789")
+        elif act == "del":
+            ok, msg = delete_post(pid)
+            bot.answer_callback_query(call.id, msg, show_alert=not ok)
 
-class SimpleHTTPRequestHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.end_headers()
-        self.wfile.write(b"Bot is running")
+        elif act == "banmenu":
+            kb = types.InlineKeyboardMarkup(row_width=3)
+            kb.add(*[types.InlineKeyboardButton(label, callback_data=f"bandur:{pid}:{code}")
+                     for code, (label, _) in DURS.items()])
+            kb.add(types.InlineKeyboardButton("⬅️ Назад", callback_data=f"back:{pid}"))
+            bot.edit_message_reply_markup(ADMIN_CHAT_ID, p["admin_msg_id"], reply_markup=kb)
+            bot.answer_callback_query(call.id, "Выберите срок")
 
-def run_dummy_server():
-    port = int(os.environ.get("PORT", 10000))
-    server = HTTPServer(('0.0.0.0', port), SimpleHTTPRequestHandler)
-    server.serve_forever()
+        elif act == "bandur":
+            code = parts[2]
+            kb = types.InlineKeyboardMarkup(row_width=1)
+            for i, r in enumerate(REASONS):
+                kb.add(types.InlineKeyboardButton(r, callback_data=f"banrs:{pid}:{code}:{i}"))
+            kb.add(types.InlineKeyboardButton("⬅️ Назад", callback_data=f"banmenu:{pid}"))
+            bot.edit_message_reply_markup(ADMIN_CHAT_ID, p["admin_msg_id"], reply_markup=kb)
+            bot.answer_callback_query(call.id, "Выберите причину")
 
-threading.Thread(target=run_dummy_server, daemon=True).start()
+        elif act == "banrs":
+            code, idx = parts[2], int(parts[3])
+            apply_ban(p["user_id"], DURS[code][1], REASONS[idx], call.from_user.id)
+            refresh_card(pid)
+            bot.answer_callback_query(call.id, "Автор заблокирован")
 
-print("Бот запускается, ждем 5 секунд для сброса старых сессий...")
-time.sleep(5)
-print("Бот запущен!")
-bot.infinity_polling()
+        elif act == "ubp":
+            if active_ban(p["user_id"]):
+                remove_ban(p["user_id"])
+       
