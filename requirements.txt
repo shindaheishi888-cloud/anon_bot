@@ -1,2 +1,5 @@
+
 pyTelegramBotAPI
-python-dotenv
+Flask
+tzdata
+psycopg2-binary
