@@ -557,4 +557,124 @@ def on_cb(call):
         elif act == "ubp":
             if active_ban(p["user_id"]):
                 remove_ban(p["user_id"])
-       
+       refresh_card(pid)
+            bot.answer_callback_query(call.id, "Разбанен")
+
+        elif act == "back":
+            refresh_card(pid)
+            bot.answer_callback_query(call.id)
+
+    except Exception as e:
+        log.exception("callback error")
+        bot.answer_callback_query(call.id, f"Ошибка: {e}"[:190], show_alert=True)
+
+
+# ───────────────────────── Сообщения пользователей ─────────────────────────
+_albums = {}
+_albums_lock = threading.Lock()
+
+
+@bot.message_handler(commands=["start"], chat_types=["private"])
+def cmd_start(m):
+    bot.send_message(
+        m.chat.id,
+        "👋 Привет! Отправь текст, фото или видео (можно сразу несколько — альбомом) — "
+        "оно анонимно уйдёт на модерацию, а после одобрения появится в канале.\n\n"
+        "Автор никогда не показывается публично.",
+        t, fid = "video", m.video.file_id
+    with _albums_lock:
+        a = _albums.get(gid)
+        if a is None:
+            a = _albums[gid] = {"items": [], "caption": "", "first": m, "timer": None}
+        a["items"].append((m.message_id, t, fid))
+        if m.caption and not a["caption"]:
+            a["caption"] = m.caption
+        if a["timer"]:
+            a["timer"].cancel()
+        a["timer"] = threading.Timer(ALBUM_WAIT, flush_album, args=(gid,))
+        a["timer"].start()
+
+
+def flush_album(gid):
+    with _albums_lock:
+        a = _albums.pop(gid, None)
+    if not a:
+        return
+    m = a["first"]
+    try:
+        err = precheck(m)
+        if err:
+            return bot.reply_to(m, err)
+        items = [(t, fid) for _, t, fid in sorted(a["items"])][:10]
+        if len(items) == 1:  # пришёл один файл — обычный пост
+            t, fid = items[0]
+            return create_post(m, t, fid, a["caption"])
+        create_post(m, "album", None, a["caption"], items=items)
+    except Exception:
+        log.exception("flush_album")
+
+
+@bot.message_handler(content_types=["text", "photo", "video"], chat_types=["private"])
+def on_content(m):
+    if m.content_type == "text" and m.text.startswith("/"):
+        return
+
+    if m.media_group_id and m.content_type in ("photo", "video"):
+        return add_to_album(m)
+
+    err = precheck(m)
+    if err:
+        return bot.reply_to(m, err)
+
+    if m.content_type == "text":
+        if not (m.text or "").strip():
+            return
+        create_post(m, "text", None, m.text)
+    elif m.content_type == "photo":
+        create_post(m, "photo", m.photo[-1].file_id, m.caption or "")
+    else:
+        create_post(m, "video", m.video.file_id, m.caption or "")
+
+
+# ───────────────────────── Веб-сервер (Render) + запуск ─────────────────────────
+app = Flask(__name__)
+
+
+@app.route("/")
+def index():
+    return "ok"
+
+
+@app.route(f"/webhook/{WEBHOOK_SECRET}", methods=["POST"])
+def webhook():
+    update = telebot.types.Update.de_json(request.get_data().decode("utf-8"))
+    bot.process_new_updates([update])
+    return "", 200
+
+
+def run_web():
+    app.run(host="0.0.0.0", port=PORT, threaded=True)
+
+
+if __name__ == "__main__":
+    init_db()
+    log.info("База данных: %s", "Postgres" if PG else f"SQLite ({DB_PATH})")
+    if WEBHOOK_BASE:
+        # Режим webhook: Telegram сам присылает обновления на наш адрес.
+        # Это нужно для бесплатного Render: пришло сообщение -> сервис проснулся.
+        web = threading.Thread(target=run_web)
+        web.start()
+        time.sleep(2)
+        bot.remove_webhook()
+        bot.set_webhook(
+            url=f"{WEBHOOK_BASE}/webhook/{WEBHOOK_SECRET}",
+            allowed_updates=["message", "callback_query"],
+        )
+        log.info("Бот запущен (webhook)")
+        web.join()
+    else:
+        # Режим polling — для локального запуска
+        threading.Thread(target=run_web, daemon=True).start()
+        bot.remove_webhook()
+        log.info("Бот запущен (polling)")
+        bot.infinity_polling(skip_pending=True, timeout=30, long_polling_timeout=30)
